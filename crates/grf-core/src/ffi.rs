@@ -40,6 +40,25 @@ pub fn run(spec: &[f64], train: &[f64], query: &[f64], out: &mut [f64]) -> Resul
     if q.p != p || !query.len().is_multiple_of(p) {
         return Err("query layout");
     }
+    let variance = || -> Result<stats::Variance> {
+        use stats::Variance::*;
+        match index(arg)? {
+            0 => Ok(if c.is_some() { CRV1 } else { HC1 }),
+            1 => Ok(HC0),
+            2 => Ok(HC1),
+            3 => Ok(HC2),
+            4 => Ok(HC3),
+            5 => Ok(CRV1),
+            6 => Ok(CRV2),
+            7 => Ok(CRV3),
+            8 => Ok(Hac(index(min_leaf)?)),
+            9 => Ok(Wild {
+                draws: index(trees)?,
+                seed: index(seed)? as u64,
+            }),
+            _ => Err("invalid variance option"),
+        }
+    };
     match op {
         0..=5 => {
             let method = match op {
@@ -57,6 +76,13 @@ pub fn run(spec: &[f64], train: &[f64], query: &[f64], out: &mut [f64]) -> Resul
                 ..Config::default()
             };
             let model = Model::fit(x, d, method, c, cfg)?;
+            if se == 0. && matches!(op, 0 | 1 | 2 | 5) {
+                if out.len() != q.n {
+                    return Err("output shape");
+                }
+                out.copy_from_slice(&model.scalar(q, false)?);
+                return Ok(());
+            }
             let preds = model.predict(q, se == 1.)?;
             let k = preds[0].estimate.len();
             if q.n.checked_mul(k * (1 + se as usize)) != Some(out.len()) {
@@ -75,7 +101,7 @@ pub fn run(spec: &[f64], train: &[f64], query: &[f64], out: &mut [f64]) -> Resul
             }
         }
         7 if d.p == 1 && out.len() == 2 * p => {
-            let r = stats::blp(x, d.col(0), c)?;
+            let r = stats::best_linear_projection(x, d.col(0), c, variance()?)?;
             out[..p].copy_from_slice(&r.coefficients);
             out[p..].copy_from_slice(&r.se);
         }
@@ -98,6 +124,24 @@ pub fn run(spec: &[f64], train: &[f64], query: &[f64], out: &mut [f64]) -> Resul
                 Matrix::new(&d.data[n..n * (k + 1)], n)?,
                 Matrix::new(&d.data[n * (k + 1)..], n)?,
             )?)
+        }
+        11 if p == 1 && d.p == 4 && out.len() == 4 => {
+            let r = stats::average_treatment_effect(
+                x.col(0),
+                d.col(0),
+                d.col(1),
+                d.col(2),
+                d.col(3),
+                c,
+                variance()?,
+            )?;
+            out.copy_from_slice(&[r.estimate, r.se, r.min_overlap, r.max_ipw]);
+        }
+        12 if p == 1 && d.p == 2 && out.len() == 6 => {
+            let r = stats::test_calibration(x.col(0), d.col(0), d.col(1), c, variance()?)?;
+            out[..2].copy_from_slice(&r.fit.coefficients);
+            out[2..4].copy_from_slice(&r.fit.se);
+            out[4..].copy_from_slice(&r.p_value);
         }
         _ => return Err("invalid operation or buffer size"),
     }

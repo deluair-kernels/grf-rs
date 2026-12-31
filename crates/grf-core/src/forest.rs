@@ -9,6 +9,15 @@ pub trait Moment: Sync {
     }
     /// Fill one contiguous vector per row, in the order supplied.
     fn gradient(&self, rows: &[usize], out: &mut [f64]) -> Result<()>;
+    /// The splitter can lend this buffer for node-local matrix solves.
+    fn gradient_with_scratch(
+        &self,
+        rows: &[usize],
+        out: &mut [f64],
+        _scratch: &mut Vec<f64>,
+    ) -> Result<()> {
+        self.gradient(rows, out)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -63,10 +72,25 @@ impl Tree {
 
     /// Query a valid row with the training feature layout.
     pub fn leaf(&self, x: Matrix, i: usize) -> &[usize] {
+        match self.nodes[self.leaf_index(x, i)] {
+            Node::Leaf { start, len } => &self.observations[start..start + len],
+            _ => unreachable!(),
+        }
+    }
+    pub(crate) fn summaries(&self, f: impl Fn(&[usize]) -> [f64; 2]) -> Vec<[f64; 2]> {
+        self.nodes
+            .iter()
+            .map(|node| match *node {
+                Node::Leaf { start, len } => f(&self.observations[start..start + len]),
+                _ => [0.; 2],
+            })
+            .collect()
+    }
+    pub(crate) fn leaf_index(&self, x: Matrix, i: usize) -> usize {
         let mut index = 0;
         loop {
             match self.nodes[index] {
-                Node::Leaf { start, len } => return &self.observations[start..start + len],
+                Node::Leaf { .. } => return index,
                 Node::Split {
                     feature,
                     cut,
@@ -86,16 +110,16 @@ pub struct Forest {
 }
 
 // SplitMix64, with multiply-high rejection to sample bounded indices.
-struct Rng(u64);
+pub(crate) struct Rng(pub(crate) u64);
 impl Rng {
-    fn next(&mut self) -> u64 {
+    pub(crate) fn next(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9e3779b97f4a7c15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
         z ^ (z >> 31)
     }
-    fn sample(&mut self, indices: &mut [usize], count: usize) {
+    pub(crate) fn sample(&mut self, indices: &mut [usize], count: usize) {
         for i in 0..count {
             let range = (indices.len() - i) as u64;
             loop {
@@ -174,9 +198,77 @@ struct Scratch {
 struct Splitter {
     features: Vec<usize>,
     labels: Vec<f64>,
+    scratch: Vec<f64>,
     order: Vec<(f64, usize)>,
     total: Vec<f64>,
     prefix: Vec<f64>,
+    sorted_x: Vec<f64>,
+    sorted_y: Vec<f64>,
+}
+
+/// Best scalar CART cut on a sorted feature and correspondingly sorted
+/// gradient labels. Return the left-child size and gain. Zero means no cut.
+/// The parent mean is shared across all candidate features.
+#[inline]
+pub fn scalar_split(x: &[f64], labels: &[f64], mean: f64, min_leaf: usize) -> (usize, f64) {
+    let n = x.len();
+    if min_leaf == 0 || min_leaf > n / 2 || labels.len() != n || x[0] == x[n - 1] {
+        return (0, 0.);
+    }
+    let end = n - min_leaf;
+    let mut sum = labels[..min_leaf - 1].iter().sum::<f64>();
+    let mut best = [0.; 4];
+    let mut left = [0; 4];
+    // Independent maxima break the loop-carried comparison dependency.
+    // Skip four tied positions together on discrete covariates.
+    let mut j = min_leaf - 1;
+    while j + 4 <= end {
+        let values = &labels[j..j + 4];
+        let keys = &x[j..=j + 4];
+        if keys[0] == keys[4] {
+            for &v in values {
+                sum += v;
+            }
+        } else {
+            for l in 0..4 {
+                sum += values[l];
+                let k = j + l + 1;
+                let diff = sum - k as f64 * mean;
+                let score = diff * diff / (k as f64 * (n - k) as f64);
+                if (keys[l] < keys[l + 1]) & (score > best[l]) {
+                    best[l] = score;
+                    left[l] = k;
+                }
+            }
+        }
+        j += 4;
+    }
+    for l in 1..4 {
+        if best[l] > best[0] || (best[l] == best[0] && left[l] < left[0]) {
+            best[0] = best[l];
+            left[0] = left[l];
+        }
+    }
+    for i in j..end {
+        sum += labels[i];
+        let k = i + 1;
+        let diff = sum - k as f64 * mean;
+        let score = diff * diff / (k as f64 * (n - k) as f64);
+        if x[i] < x[k] && score > best[0] {
+            best[0] = score;
+            left[0] = k;
+        }
+    }
+    (left[0], best[0] * n as f64)
+}
+
+fn midpoint(lo: f64, hi: f64) -> f64 {
+    let mid = lo * 0.5 + hi * 0.5;
+    if mid >= lo && mid < hi {
+        mid
+    } else {
+        lo
+    }
 }
 
 struct Builder<'a, M> {
@@ -193,7 +285,9 @@ impl<M: Moment> Builder<'_, M> {
         let d = self.moment.dimensions();
         let b = &mut self.buf;
         b.labels.resize(d * rows.len(), 0.);
-        self.moment.gradient(rows, &mut b.labels).ok()?;
+        self.moment
+            .gradient_with_scratch(rows, &mut b.labels, &mut b.scratch)
+            .ok()?;
         b.total.resize(d, 0.);
         b.total.fill(0.);
         for values in b.labels.chunks_exact(d) {
@@ -214,6 +308,23 @@ impl<M: Moment> Builder<'_, M> {
             b.order
                 .extend(rows.iter().enumerate().map(|(k, &i)| (col[i], k)));
             b.order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            if d == 1 {
+                b.sorted_x.clear();
+                b.sorted_y.clear();
+                b.sorted_x.extend(b.order.iter().map(|v| v.0));
+                b.sorted_y.extend(b.order.iter().map(|v| b.labels[v.1]));
+                let (k, gain) = scalar_split(
+                    &b.sorted_x,
+                    &b.sorted_y,
+                    b.total[0] / rows.len() as f64,
+                    self.cfg.min_leaf,
+                );
+                if gain > best {
+                    best = gain;
+                    split = Some((feature, midpoint(b.sorted_x[k - 1], b.sorted_x[k])));
+                }
+                continue;
+            }
             b.prefix.fill(0.);
             for k in 1..=rows.len() - self.cfg.min_leaf {
                 let (lo, j) = b.order[k - 1];
@@ -234,8 +345,7 @@ impl<M: Moment> Builder<'_, M> {
                     .sum::<f64>()
                     / (k as f64 * (1. - frac));
                 if gain > best {
-                    let mid = lo * 0.5 + hi * 0.5;
-                    let cut = if mid >= lo && mid < hi { mid } else { lo };
+                    let cut = midpoint(lo, hi);
                     best = gain;
                     split = Some((feature, cut));
                 }
@@ -431,5 +541,31 @@ mod tests {
         let mut sparse = ids;
         sparse[1] = 0;
         assert!(fit(x, &sparse, cfg, &Coordinate::default()).is_err());
+    }
+}
+
+#[test]
+fn scalar_cut_matches_exhaustive_with_ties_and_tails() {
+    for n in 2..100 {
+        let x: Vec<_> = (0..n).map(|i| (i / 3) as f64).collect();
+        let y: Vec<_> = (0..n).map(|i| (i % 5) as f64).collect();
+        let mean = y.iter().sum::<f64>() / n as f64;
+        for min in 1..=n / 2 {
+            let mut expected = (0, 0.);
+            for k in min..=n - min {
+                if x[k - 1] == x[k] {
+                    continue;
+                }
+                let diff = y[..k].iter().sum::<f64>() - k as f64 * mean;
+                let gain = diff * diff / ((k * (n - k)) as f64);
+                if gain > expected.1 {
+                    expected = (k, gain);
+                }
+            }
+            assert_eq!(
+                scalar_split(&x, &y, mean, min),
+                (expected.0, expected.1 * n as f64)
+            );
+        }
     }
 }

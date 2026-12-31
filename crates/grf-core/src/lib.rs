@@ -28,6 +28,7 @@ impl<'a> Matrix<'a> {
     }
 }
 
+pub mod evaluation;
 pub mod ffi;
 pub mod forest;
 pub mod model;

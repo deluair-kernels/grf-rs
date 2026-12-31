@@ -15,9 +15,15 @@ grf <- local({
                       ncol(query) == p, nrow(query) > 0)
             m <- nrow(query)
         } else query <- numeric()
-        dims <- if (op == 7) c(p, 2) else if (op == 8) c(1, 4) else
+        contrasts <- d - 3
+        if (op == 4 && d == 2) {
+            arms <- train[,p+2]
+            stopifnot(all(arms >= 0 & arms < n & arms == floor(arms)))
+            contrasts <- max(arms)
+        }
+        dims <- if (op == 7) c(p, 2) else if (op %in% c(8,11)) c(1, 4) else if (op == 12) c(2,3) else
             if (op == 9) c(n, 1) else if (op == 10) c(n, d %/% 2) else
-            c(m, (if (op == 4) d - 3 else 1) * (1 + se))
+            c(m, (if (op == 4) contrasts else 1) * (1 + se))
         spec <- c(op, n, p, arg, trees, seed, clustered, se, min_leaf)
         .Call(call, kernel, as.double(spec), train, query, as.integer(dims))
     }

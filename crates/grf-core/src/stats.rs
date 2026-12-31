@@ -28,7 +28,7 @@ pub fn dr_scores(y: &[f64], w: &[f64], e: &[f64], mu0: &[f64], mu1: &[f64]) -> R
     Ok(out)
 }
 
-fn groups(n: usize, clusters: Option<&[usize]>) -> Result<(Vec<usize>, usize)> {
+pub(crate) fn groups(n: usize, clusters: Option<&[usize]>) -> Result<(Vec<usize>, usize)> {
     let Some(ids) = clusters else {
         return Ok(((0..n).collect(), n));
     };
@@ -49,104 +49,261 @@ fn groups(n: usize, clusters: Option<&[usize]>) -> Result<(Vec<usize>, usize)> {
     Ok((rows, map.len()))
 }
 
+use nalgebra::{DMatrix, DVector};
+use statrs::distribution::{ContinuousCDF, StudentsT};
+
+#[derive(Clone, Copy, Debug)]
+pub enum Variance {
+    HC0,
+    HC1,
+    HC2,
+    HC3,
+    CRV1,
+    CRV2,
+    CRV3,
+    /// Bartlett kernel, row order is time order.
+    Hac(usize),
+    /// Fixed-design wild bootstrap with one Rademacher draw per independent unit.
+    Wild {
+        draws: usize,
+        seed: u64,
+    },
+}
+
 #[derive(Debug)]
 pub struct Projection {
+    /// Minimum-norm solution when some columns are aliased.
     pub coefficients: Vec<f64>,
-    /// Column-major sandwich covariance.
     pub covariance: Vec<f64>,
     pub se: Vec<f64>,
+    pub rank: usize,
+    pub max_leverage: f64,
+    pub condition: f64,
+    pub units: usize,
 }
 
-fn solve(r: &[f64], b: &mut [f64]) {
-    let p = b.len();
-    for j in (0..p).rev() {
-        let row = &r[j * p..(j + 1) * p];
-        b[j] = (b[j] - dot(&row[j + 1..], &b[j + 1..])) / row[j];
+fn default_variance(c: Option<&[usize]>) -> Variance {
+    if c.is_some() {
+        Variance::CRV1
+    } else {
+        Variance::HC1
     }
 }
 
-fn dot(x: &[f64], y: &[f64]) -> f64 {
-    x.iter().zip(y).map(|(a, b)| a * b).sum()
+pub fn blp(x: Matrix<'_>, scores: &[f64], clusters: Option<&[usize]>) -> Result<Projection> {
+    best_linear_projection(x, scores, clusters, default_variance(clusters))
 }
 
-/// Best linear projection of scores on the supplied columns. Include a constant
-/// column for an intercept. Uses HC1 for independent units and CR1 for clusters.
-pub fn blp(x: Matrix<'_>, scores: &[f64], clusters: Option<&[usize]>) -> Result<Projection> {
+/// Column-pivoted QR followed by a QR of the retained R transpose.
+/// Compute the sandwich in the retained orthonormal basis.
+pub fn best_linear_projection(
+    x: Matrix,
+    scores: &[f64],
+    clusters: Option<&[usize]>,
+    variance: Variance,
+) -> Result<Projection> {
+    use Variance::*;
     let (n, p) = (x.n, x.p);
-    if p == 0
-        || n <= p
-        || n != scores.len()
-        || !scores.iter().all(|v| v.is_finite())
+    if n < 2
+        || p == 0
         || n.checked_mul(p) != Some(x.data.len())
+        || scores.len() != n
+        || !scores.iter().chain(x.data).all(|a| a.is_finite())
     {
-        return Err("invalid projection design or scores");
+        return Err("invalid projection inputs");
+    }
+    if !matches!(variance, Wild { .. })
+        && clusters.is_some() != matches!(variance, CRV1 | CRV2 | CRV3)
+    {
+        return Err("use a cluster covariance with cluster ids");
     }
     let (group, g) = groups(n, clusters)?;
-    let mut q = x.data.to_vec();
-    let mut r = vec![0.; p * p];
-    let mut beta = vec![0.; p];
-    let mut residual = scores.to_vec();
-    // Twice-orthogonalized modified Gram-Schmidt avoids forming X'X.
-    for j in 0..p {
-        let (basis, tail) = q.split_at_mut(j * n);
-        let col = &mut tail[..n];
-        let original = dot(col, col).sqrt();
-        for _ in 0..2 {
-            for (k, u) in basis.chunks_exact(n).enumerate() {
-                let a = dot(u, col);
-                r[k * p + j] += a;
-                for (v, b) in col.iter_mut().zip(u) {
-                    *v -= a * b;
+    let (basis, r, perm) = DMatrix::from_column_slice(n, p, x.data)
+        .col_piv_qr()
+        .unpack();
+    let tol = r[(0, 0)].abs() * n.max(p) as f64 * f64::EPSILON;
+    let rank = r.diagonal().iter().take_while(|v| v.abs() > tol).count();
+    if rank == 0 || rank >= n {
+        return Err("zero rank or no residual degrees of freedom");
+    }
+    let u = basis.columns(0, rank).into_owned();
+    // X P = U R, R' = V T. Minimum-norm inverse maps via P V T^{-T}.
+    let (v, t) = r.rows(0, rank).transpose().qr().unpack();
+    let inv = t
+        .solve_upper_triangular(&DMatrix::identity(rank, rank))
+        .ok_or("singular projection")?;
+    let condition = t.norm() * inv.norm();
+    let mut map = v * inv.transpose();
+    perm.inv_permute_rows(&mut map);
+    let y = DVector::from_column_slice(scores);
+    let fit = u.tr_mul(&y);
+    let beta = &map * &fit;
+    let residual = y - &u * fit;
+    let mut z = DMatrix::<f64>::zeros(rank, g);
+    let mut max_leverage = 0_f64;
+    for i in 0..n {
+        let h = u.row(i).norm_squared();
+        max_leverage = max_leverage.max(h);
+        let mut r = residual[i];
+        if matches!(variance, HC2 | HC3) {
+            if 1. - h <= 1e-12 {
+                return Err("unit leverage");
+            }
+            r /= if matches!(variance, HC2) {
+                (1. - h).sqrt()
+            } else {
+                1. - h
+            };
+        }
+        for j in 0..rank {
+            z[(j, group[i])] += r * u[(i, j)];
+        }
+    }
+    if matches!(variance, CRV2 | CRV3) {
+        // U_g' f(I-U_g U_g') r_g = f(I-U_g' U_g) U_g' r_g.
+        // Work with rank x rank blocks even for very large clusters.
+        let mut rows = vec![Vec::new(); g];
+        for (i, &id) in group.iter().enumerate() {
+            rows[id].push(i);
+        }
+        for (id, idx) in rows.iter().enumerate() {
+            let ug = u.select_rows(idx);
+            let eig = ug.tr_mul(&ug).symmetric_eigen();
+            let mut rotated = eig.eigenvectors.tr_mul(&z.column(id));
+            for (v, &h) in rotated.iter_mut().zip(eig.eigenvalues.iter()) {
+                if 1. - h <= 1e-12 {
+                    return Err("singular cluster leverage");
                 }
+                *v /= if matches!(variance, CRV2) {
+                    (1. - h).sqrt()
+                } else {
+                    1. - h
+                };
+            }
+            z.set_column(id, &(eig.eigenvectors * rotated));
+        }
+    }
+    let mut meat = &z * z.transpose();
+    match variance {
+        HC1 | CRV1 => meat *= g as f64 / (g - 1) as f64 * (n - 1) as f64 / (n - rank) as f64,
+        Hac(lags) => {
+            if lags >= n {
+                return Err("HAC lag exceeds sample");
+            }
+            for lag in 1..=lags {
+                let cross = z.columns(lag, n - lag) * z.columns(0, n - lag).transpose();
+                meat += (&cross + cross.transpose()) * (1. - lag as f64 / (lags + 1) as f64);
             }
         }
-        let norm = dot(col, col).sqrt();
-        if !norm.is_finite() || norm <= original * f64::EPSILON * n as f64 {
-            return Err("singular or ill-conditioned projection design");
-        }
-        r[j * p + j] = norm;
-        for v in col.iter_mut() {
-            *v /= norm;
-        }
-        beta[j] = dot(&residual, col);
-        for (v, b) in residual.iter_mut().zip(col) {
-            *v -= beta[j] * *b;
-        }
-    }
-    solve(&r, &mut beta);
-    let mut influences = vec![0.; g * p];
-    for (j, col) in q.chunks_exact(n).enumerate() {
-        for i in 0..n {
-            influences[group[i] * p + j] += col[i] * residual[i];
-        }
-    }
-    let mut covariance = vec![0.; p * p];
-    for b in influences.chunks_exact_mut(p) {
-        solve(&r, b);
-        for j in 0..p {
-            for k in 0..=j {
-                covariance[j * p + k] += b[j] * b[k];
+        Wild { draws, seed } => {
+            if draws < 2 {
+                return Err("need two bootstrap draws");
             }
+            let mut rng = crate::forest::Rng(seed);
+            let mut mean = DVector::zeros(rank);
+            let mut signs = DVector::zeros(g);
+            meat.fill(0.);
+            for b in 1..=draws {
+                for v in signs.iter_mut() {
+                    *v = if rng.next() >> 63 == 0 { -1. } else { 1. };
+                }
+                let delta = &z * &signs - &mean;
+                mean += &delta / (b as f64);
+                meat += &delta * delta.transpose() * ((b - 1) as f64 / b as f64);
+            }
+            meat /= (draws - 1) as f64;
         }
+        _ => {}
     }
-    let scale = g as f64 / (g - 1) as f64 * (n - 1) as f64 / (n - p) as f64;
-    for j in 0..p {
-        for k in 0..=j {
-            covariance[j * p + k] *= scale;
-            covariance[k * p + j] = covariance[j * p + k];
-        }
-    }
-    if !covariance.iter().chain(&beta).all(|a| a.is_finite()) {
+    let cov = &map * meat * map.transpose();
+    if !cov.iter().chain(beta.iter()).all(|v| v.is_finite()) {
         return Err("nonfinite projection");
     }
-    let se = (0..p).map(|j| covariance[j * p + j].sqrt()).collect();
     Ok(Projection {
-        coefficients: beta,
-        covariance,
-        se,
+        coefficients: beta.as_slice().to_vec(),
+        covariance: cov.as_slice().to_vec(),
+        se: cov.diagonal().iter().map(|v| v.max(0.).sqrt()).collect(),
+        rank,
+        max_leverage,
+        condition,
+        units: g,
     })
 }
 
+#[derive(Debug)]
+pub struct Effect {
+    pub estimate: f64,
+    pub se: f64,
+    pub min_overlap: f64,
+    pub max_ipw: f64,
+}
+pub fn average_treatment_effect(
+    y: &[f64],
+    w: &[f64],
+    e: &[f64],
+    mu0: &[f64],
+    mu1: &[f64],
+    clusters: Option<&[usize]>,
+    variance: Variance,
+) -> Result<Effect> {
+    let scores = dr_scores(y, w, e, mu0, mu1)?;
+    let fit = best_linear_projection(
+        Matrix::new(&vec![1.; y.len()], y.len())?,
+        &scores,
+        clusters,
+        variance,
+    )?;
+    Ok(Effect {
+        estimate: fit.coefficients[0],
+        se: fit.se[0],
+        min_overlap: e.iter().map(|&p| p.min(1. - p)).fold(1., f64::min),
+        max_ipw: e
+            .iter()
+            .zip(w)
+            .map(|(&p, &a)| 1. / if a == 1. { p } else { 1. - p })
+            .fold(1., f64::max),
+    })
+}
+
+#[derive(Debug)]
+pub struct Calibration {
+    pub fit: Projection,
+    /// Upper-tail tests against zero, in mean and differential order.
+    pub p_value: [f64; 2],
+}
+/// Use held-out or cross-fitted predictions. Inputs are Y-m, W-e and CATE.
+pub fn test_calibration(
+    y_res: &[f64],
+    w_res: &[f64],
+    tau: &[f64],
+    clusters: Option<&[usize]>,
+    variance: Variance,
+) -> Result<Calibration> {
+    let n = tau.len();
+    if n < 3 || w_res.len() != n || y_res.len() != n {
+        return Err("invalid calibration inputs");
+    }
+    let avg = tau.iter().sum::<f64>() / n as f64;
+    let design: Vec<_> = w_res
+        .iter()
+        .map(|w| w * avg)
+        .chain(w_res.iter().zip(tau).map(|(w, t)| w * (t - avg)))
+        .collect();
+    let fit = best_linear_projection(Matrix::new(&design, n)?, y_res, clusters, variance)?;
+    if fit.rank != 2 || fit.se.contains(&0.) {
+        return Err("unidentified calibration test");
+    }
+    let df = if clusters.is_some() {
+        fit.units - 1
+    } else {
+        n - 2
+    };
+    let dist = StudentsT::new(0., 1., df as f64).map_err(|_| "invalid degrees of freedom")?;
+    let p_value = std::array::from_fn(|j| dist.sf(fit.coefficients[j] / fit.se[j]));
+    Ok(Calibration { fit, p_value })
+}
+
+pub use rate as rank_average_treatment_effect;
 #[derive(Debug)]
 pub struct Rate {
     pub autoc: f64,
@@ -259,7 +416,10 @@ mod tests {
         near(p.se[1], 5f64.sqrt());
         let c = blp(x, &y, Some(&[42, 9, 42, 9])).unwrap();
         near(c.se[1], 1.5f64.sqrt());
-        assert!(blp(Matrix::new(&[1.; 8], 4).unwrap(), &y, None).is_err());
+        let alias = blp(Matrix::new(&[1.; 8], 4).unwrap(), &y, None).unwrap();
+        assert_eq!(alias.rank, 1);
+        near(alias.coefficients[0], 2.);
+        near(alias.coefficients[1], 2.);
     }
     #[test]
     fn fractional_ranking() {
@@ -280,4 +440,16 @@ mod tests {
         near(tied.qini, 0.);
         near(tied.qini_se, 0.);
     }
+}
+
+#[test]
+fn leverage_rank_and_invalid_inference() {
+    let x = Matrix::new(&[1., 1., 1., 1., 1., 0., 0., 0.], 4).unwrap();
+    let y = [1., 2., 3., 4.];
+    assert!(best_linear_projection(x, &y, None, Variance::HC3).is_err());
+    assert!(best_linear_projection(x, &y, Some(&[4, 4, 7, 7]), Variance::CRV2).is_err());
+    assert!(best_linear_projection(x, &y, None, Variance::Hac(4)).is_err());
+    assert!(best_linear_projection(x, &y, None, Variance::CRV1).is_err());
+    assert!(test_calibration(&y, &y, &[1.; 4], None, Variance::HC1).is_err());
+    assert!(blp(Matrix::new(&[0.; 4], 4).unwrap(), &y, None).is_err());
 }

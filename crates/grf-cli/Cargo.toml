@@ -6,8 +6,11 @@ license="MIT"
 default-run="grf"
 
 [dependencies]
+csv = "1.4.0"
+flate2 = "1.2.0"
 grf-core={path="../grf-core"}
 memmap2="0.9"
+serde_json = "1.0.158"
 
 [[bin]]
 name="grf"

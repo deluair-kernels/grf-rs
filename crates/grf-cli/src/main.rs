@@ -1,3 +1,4 @@
+mod table;
 use memmap2::Mmap;
 use std::{
     env,
@@ -20,6 +21,9 @@ fn doubles(data: &[u8]) -> Result<&[f64], String> {
 }
 fn run() -> Result<(), String> {
     let a: Vec<_> = env::args().skip(1).collect();
+    if a.first().is_some_and(|s| s == "analyze") {
+        return table::run(&a);
+    }
     if !(11..=12).contains(&a.len()) {
         return Err(
             "usage: grf OP N P ARG TREES SEED CLUSTERED SE MIN_LEAF OUTPUT_COUNT TRAIN [QUERY]"

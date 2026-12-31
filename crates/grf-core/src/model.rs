@@ -162,14 +162,22 @@ impl Scores {
             }
         }
     }
-    fn solve(&self, a: &[f64]) -> Result<(Vec<f64>, Vec<f64>)> {
+    // Overwrite the Jacobian in a, leaving the RHS intact.
+    fn solve_into(&self, a: &mut [f64], theta: &mut [f64], inv: &mut [f64]) -> Result<()> {
         let k = self.k;
-        let mut mat = a[k..].to_vec();
-        let mut inv = vec![0.; k * k];
+        let (rhs, mat) = a.split_at_mut(k);
+        inv.fill(0.);
         for j in 0..k {
             inv[j * k + j] = 1.
         }
         for j in 0..k {
+            let row = (j..k)
+                .max_by(|&i, &l| mat[i * k + j].abs().total_cmp(&mat[l * k + j].abs()))
+                .unwrap();
+            for l in 0..k {
+                mat.swap(j * k + l, row * k + l);
+                inv.swap(j * k + l, row * k + l);
+            }
             let pivot = mat[j * k + j];
             if !pivot.is_finite() || pivot.abs() < 1e-12 {
                 return Err("singular local moment");
@@ -189,11 +197,10 @@ impl Scores {
                 }
             }
         }
-        let theta = inv
-            .chunks_exact(k)
-            .map(|r| r.iter().zip(a).map(|(x, y)| x * y).sum())
-            .collect();
-        Ok((theta, inv))
+        for (t, row) in theta.iter_mut().zip(inv.chunks_exact(k)) {
+            *t = row.iter().zip(rhs.iter()).map(|(x, y)| x * y).sum();
+        }
+        Ok(())
     }
     fn influence(&self, i: usize, t: &[f64], inv: &[f64], out: &mut [f64]) {
         let mut r = self.y[i];
@@ -214,6 +221,14 @@ impl Moment for Scores {
         self.k
     }
     fn gradient(&self, rows: &[usize], out: &mut [f64]) -> Result<()> {
+        self.gradient_with_scratch(rows, out, &mut Vec::new())
+    }
+    fn gradient_with_scratch(
+        &self,
+        rows: &[usize],
+        out: &mut [f64],
+        scratch: &mut Vec<f64>,
+    ) -> Result<()> {
         if let Some(q) = self.quantile {
             for (v, &i) in out.iter_mut().zip(rows) {
                 *v = self.y[i]
@@ -235,11 +250,15 @@ impl Moment for Scores {
                 *v = (u - beta * w) * scale
             }
         } else {
-            let mut a = vec![0.; self.k * (1 + self.k)];
-            self.add(rows, &mut a);
-            let (t, inv) = self.solve(&a)?;
+            let len = self.k * (1 + self.k);
+            scratch.resize(2 * len, 0.);
+            let (a, work) = scratch.split_at_mut(len);
+            let (t, inv) = work.split_at_mut(self.k);
+            a.fill(0.);
+            self.add(rows, a);
+            self.solve_into(a, t, inv)?;
             for (&i, o) in rows.iter().zip(out.chunks_exact_mut(self.k)) {
-                self.influence(i, &t, &inv, o)
+                self.influence(i, t, inv, o)
             }
         }
         Ok(())
@@ -248,10 +267,16 @@ impl Moment for Scores {
 
 pub struct Model {
     forest: Forest,
+    leaves: Vec<Vec<[f64; 2]>>,
     s: Scores,
     groups: Vec<usize>,
     g: usize,
     p: usize,
+}
+pub struct FirstStage {
+    pub slope: f64,
+    pub partial_r2: f64,
+    pub effective_rows: f64,
 }
 pub struct Prediction {
     pub estimate: Vec<f64>,
@@ -269,10 +294,67 @@ impl Model {
             return Err("row mismatch");
         }
         // Short input layouts request cluster-out-of-bag nuisance estimates.
+        if matches!(method, Method::MultiArm) && data.p == 2 {
+            let arms = data.col(1);
+            if arms
+                .iter()
+                .any(|&v| v < 0. || v >= x.n as f64 || v.fract() != 0.)
+            {
+                return Err("invalid arm id");
+            }
+            let k = arms.iter().copied().fold(0., f64::max) as usize;
+            let mut seen = vec![false; k + 1];
+            for &a in arms {
+                seen[a as usize] = true;
+            }
+            if k < 2 || seen.contains(&false) {
+                return Err("need contiguous arms starting at zero");
+            }
+            // Fit binary indicators separately, then normalize with the
+            // baseline included. OOB estimates may otherwise fail to sum to 1.
+            let mut rng = forest::Rng(cfg.seed);
+            let mut regress = |y: &[f64]| {
+                Self::fit(
+                    x,
+                    Matrix::new(y, x.n)?,
+                    Method::Mean,
+                    clusters,
+                    Config {
+                        seed: rng.next(),
+                        ..cfg
+                    },
+                )?
+                .scalar(x, true)
+            };
+            let mut augmented = data.data.to_vec();
+            augmented.extend(regress(data.col(0))?);
+            let mut total = vec![0.; x.n];
+            for a in 0..=k {
+                let indicator: Vec<_> = arms.iter().map(|&v| f64::from(v as usize == a)).collect();
+                for (sum, p) in total.iter_mut().zip(regress(&indicator)?) {
+                    let prob = p.max(1e-6);
+                    *sum += prob;
+                    if a != 0 {
+                        augmented.push(prob);
+                    }
+                }
+            }
+            for col in augmented[3 * x.n..].chunks_exact_mut(x.n) {
+                for (v, sum) in col.iter_mut().zip(&total) {
+                    *v /= sum;
+                }
+            }
+            return Self::fit(x, Matrix::new(&augmented, x.n)?, method, clusters, cfg);
+        }
         let raw = matches!(method, Method::Causal) && data.p == 2
             || matches!(method, Method::Instrumental) && data.p == 3;
         if raw {
             let is_binary = data.col(1).iter().copied().all(binary);
+            if matches!(method, Method::Causal)
+                && (!is_binary || !data.col(1).contains(&0.) || !data.col(1).contains(&1.))
+            {
+                return Err("expected both treatment levels");
+            }
             let mut augmented = Vec::with_capacity(data.p * 2 * x.n);
             augmented.extend_from_slice(&data.data[..2 * x.n]);
             for j in 0..data.p {
@@ -295,8 +377,7 @@ impl Model {
                         ..cfg
                     },
                 )?;
-                for pred in nuisance.oob(x)? {
-                    let v = pred.estimate[0];
+                for v in nuisance.scalar(x, true)? {
                     augmented.push(if j == 1 && is_binary {
                         v.clamp(1e-6, 1. - 1e-6)
                     } else {
@@ -320,13 +401,106 @@ impl Model {
         let g = if clusters.is_none() { x.n } else { map.len() };
         let s = Scores::new(method, data)?;
         let forest = forest::fit(x, &groups, cfg, &s)?;
+        let leaves = if s.cache.is_empty() {
+            vec![]
+        } else {
+            forest
+                .trees
+                .par_iter()
+                .map(|tree| {
+                    tree.summaries(|rows| {
+                        let mut a = [0.; 2];
+                        s.add(rows, &mut a);
+                        a
+                    })
+                })
+                .collect()
+        };
         Ok(Self {
+            leaves,
             forest,
             s,
             groups,
             g,
             p: x.p,
         })
+    }
+    /// Forest weights for one query, in training row order.
+    pub fn weights(&self, x: Matrix, i: usize) -> Result<Vec<f64>> {
+        if i >= x.n || x.p != self.p {
+            return Err("invalid query");
+        }
+        let mut weights = vec![0.; self.groups.len()];
+        for tree in &self.forest.trees {
+            let leaf = tree.leaf(x, i);
+            let mass = 1. / (self.forest.trees.len() as f64 * leaf.len() as f64);
+            for &j in leaf {
+                weights[j] += mass;
+            }
+        }
+        Ok(weights)
+    }
+
+    /// Descriptive first-stage diagnostics for a residualized instrument.
+    pub fn first_stage(&self, x: Matrix, i: usize) -> Result<FirstStage> {
+        if self.s.z.is_empty() {
+            return Err("requires instrumental forest");
+        }
+        let (mut zz, mut zw, mut ww, mut mass) = (0., 0., 0., 0.);
+        for (j, a) in self.weights(x, i)?.into_iter().enumerate() {
+            let z = self.s.z[j];
+            let w = self.s.w[j];
+            zz += a * z * z;
+            zw += a * z * w;
+            ww += a * w * w;
+            mass += a * a;
+        }
+        if zz <= 0. || ww <= 0. || ![zz, zw, ww, zw / zz].iter().all(|v| v.is_finite()) {
+            return Err("no usable first stage");
+        }
+        Ok(FirstStage {
+            slope: zw / zz,
+            partial_r2: ((zw / zz.sqrt()) / ww.sqrt()).powi(2).min(1.),
+            effective_rows: 1. / mass,
+        })
+    }
+    /// Scalar point estimates with tree-major traversal in cache-sized query blocks.
+    /// When oob is set, x must be the training matrix in original order.
+    pub fn scalar(&self, x: Matrix, oob: bool) -> Result<Vec<f64>> {
+        if x.p != self.p || (oob && x.n != self.groups.len()) || self.s.cache.is_empty() {
+            return Err("invalid scalar prediction request");
+        }
+        const BLOCK: usize = 256;
+        let mut out = vec![0.; x.n];
+        out.par_chunks_mut(BLOCK)
+            .enumerate()
+            .try_for_each(|(block, chunk)| {
+                let mut den = [0.; BLOCK];
+                let mut count = [0usize; BLOCK];
+                for (tree, moments) in self.forest.trees.iter().zip(&self.leaves) {
+                    for (j, v) in chunk.iter_mut().enumerate() {
+                        let i = block * BLOCK + j;
+                        if oob && !tree.is_oob(self.groups[i]) {
+                            continue;
+                        }
+                        let [a, b] = moments[tree.leaf_index(x, i)];
+                        *v += a;
+                        den[j] += b;
+                        count[j] += 1;
+                    }
+                }
+                for (j, v) in chunk.iter_mut().enumerate() {
+                    if count[j] == 0 || den[j].abs() < 1e-12 * count[j] as f64 {
+                        return Err("no eligible trees or singular local moment");
+                    }
+                    *v = (*v / count[j] as f64) / (den[j] / count[j] as f64);
+                    if !v.is_finite() {
+                        return Err("nonfinite prediction");
+                    }
+                }
+                Ok(())
+            })?;
+        Ok(out)
     }
     pub fn predict(&self, x: Matrix, se: bool) -> Result<Vec<Prediction>> {
         self.batch(x, se, false)
@@ -344,6 +518,16 @@ impl Model {
         }
         if se && self.s.quantile.is_some() {
             return Err("quantile SE unavailable");
+        }
+        if !se && !self.leaves.is_empty() {
+            return Ok(self
+                .scalar(x, oob)?
+                .into_iter()
+                .map(|v| Prediction {
+                    estimate: vec![v],
+                    se: vec![],
+                })
+                .collect());
         }
         (0..x.n)
             .into_par_iter()
@@ -383,9 +567,13 @@ impl Model {
         if let Some(q) = self.s.quantile {
             values.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
             let mut sum = 0.;
+            let mut correction = 0.;
             let mut quant = 0.;
             for (v, w) in values {
-                sum += w;
+                let adjusted = w - correction;
+                let next = sum + adjusted;
+                correction = (next - sum) - adjusted;
+                sum = next;
                 quant = v;
                 if sum >= q * b as f64 {
                     break;
@@ -405,7 +593,10 @@ impl Model {
             }
             (vec![a[0] / a[1]], if se { vec![1. / a[1]] } else { vec![] })
         } else {
-            self.s.solve(a)?
+            let mut t = vec![0.; k];
+            let mut inv = vec![0.; k * k];
+            self.s.solve_into(a, &mut t, &mut inv)?;
+            (t, inv)
         };
         let se = if se {
             self.ij(x, i, &estimate, &inv, &self.forest.trees)?
@@ -553,5 +744,39 @@ mod tests {
         )
         .unwrap();
         assert!(model.predict(x, false).is_err());
+    }
+}
+
+#[test]
+fn iv_weighted_first_stage_and_scalar_cache() {
+    let x: Vec<_> = (0..80).map(|i| i as f64).collect();
+    let w: Vec<_> = x.iter().map(|v| v % 2.).collect();
+    let data = [
+        x.clone(),
+        w.clone(),
+        vec![0.; 80],
+        vec![0.5; 80],
+        w,
+        vec![0.5; 80],
+    ]
+    .concat();
+    let x = Matrix::new(&x, 80).unwrap();
+    let model = Model::fit(
+        x,
+        Matrix::new(&data, 80).unwrap(),
+        Method::Instrumental,
+        None,
+        Config {
+            trees: 64,
+            ..Config::default()
+        },
+    )
+    .unwrap();
+    let first = model.first_stage(x, 0).unwrap();
+    assert!((first.slope - 1.).abs() < 1e-12 && (first.partial_r2 - 1.).abs() < 1e-12);
+    assert!((model.weights(x, 0).unwrap().iter().sum::<f64>() - 1.).abs() < 1e-12);
+    let cached = model.scalar(x, false).unwrap();
+    for (i, p) in model.predict(x, true).unwrap().iter().enumerate() {
+        assert_eq!(p.estimate[0], cached[i]);
     }
 }
