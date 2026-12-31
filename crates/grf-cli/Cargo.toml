@@ -1,0 +1,14 @@
+[package]
+name="grf-cli"
+version="0.1.0"
+edition="2021"
+license="MIT"
+default-run="grf"
+
+[dependencies]
+grf-core={path="../grf-core"}
+memmap2="0.9"
+
+[[bin]]
+name="grf"
+path="src/main.rs"
