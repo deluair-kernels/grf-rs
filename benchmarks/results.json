@@ -1,0 +1,72 @@
+{
+  "measured_utc": "2026-12-31T01:27:13.682365+00:00",
+  "dataset": "R datasets::ToothGrowth",
+  "observations": 60,
+  "seed": 2026,
+  "kernel": "indexed local Robinson moment ratios",
+  "neighborhoods": 32768,
+  "width": 32,
+  "warmups": 3,
+  "samples_ns": {
+    "rust": [
+      181667,
+      181875,
+      193292,
+      190666,
+      192375,
+      187208,
+      195125,
+      189125,
+      188291
+    ],
+    "clang": [
+      264000,
+      273000,
+      278000,
+      283000,
+      283000,
+      285000,
+      284000,
+      282000,
+      296000
+    ],
+    "numpy": [
+      1270875,
+      1291291,
+      1276084,
+      1291625,
+      1284500,
+      1289125,
+      1248583,
+      1290875,
+      1226125
+    ]
+  },
+  "median_ns": {
+    "rust": 189125,
+    "clang": 283000,
+    "numpy": 1284500
+  },
+  "speedup_vs": {
+    "clang": 1.4963648380700594,
+    "numpy": 6.791804362194316
+  },
+  "sums": {
+    "rust": 1213010.5625,
+    "clang": 1213010.5625,
+    "numpy": 1213010.5625
+  },
+  "sha256": {
+    "rust": "9d6d76a78d33ce9f913b9d79f689fc8e289593792b110163a4adba9490090d71",
+    "clang": "9d6d76a78d33ce9f913b9d79f689fc8e289593792b110163a4adba9490090d71",
+    "numpy": "9d6d76a78d33ce9f913b9d79f689fc8e289593792b110163a4adba9490090d71"
+  },
+  "host": "macOS-27.3.1-arm64-arm-64bit-Mach-O",
+  "cpu": "Apple M5 Max",
+  "rustc": "rustc 1.98.1 (48a229cea 2026-09-01)",
+  "clang": "Apple clang version 21.0.0 (clang-2100.3.34.2)",
+  "python": "3.13.18",
+  "numpy": "2.6.0",
+  "scipy": "1.18.1",
+  "r": "Rscript (R) version 4.6.2 (2026-10-29)"
+}

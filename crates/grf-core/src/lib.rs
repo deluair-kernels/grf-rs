@@ -7,7 +7,11 @@ pub struct Matrix<'a> {
 }
 impl<'a> Matrix<'a> {
     pub fn new(data: &'a [f64], n: usize) -> Result<Self> {
-        if n == 0 || data.is_empty() || data.len() % n != 0 || !data.iter().all(|v| v.is_finite()) {
+        if n == 0
+            || data.is_empty()
+            || !data.len().is_multiple_of(n)
+            || !data.iter().all(|v| v.is_finite())
+        {
             return Err("invalid matrix");
         }
         Ok(Self {
@@ -23,3 +27,9 @@ impl<'a> Matrix<'a> {
         self.data[j * self.n + i]
     }
 }
+
+pub mod ffi;
+pub mod forest;
+pub mod model;
+pub mod policy;
+pub mod stats;
